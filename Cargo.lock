@@ -237,6 +237,7 @@ dependencies = [
  "anyhow",
  "axum",
  "chrono",
+ "futures-util",
  "hcloud",
  "plugin-server",
  "reqwest",

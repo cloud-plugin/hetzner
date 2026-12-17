@@ -197,11 +197,16 @@ impl Naming {
         Ok(())
     }
 
-    /// Provider-side name of an instance's resources.
-    pub(crate) fn resource(&self, id: &str) -> Result<String, Status> {
+    pub(crate) fn validate_id(id: &str) -> Result<(), Status> {
         if !(16..=44).contains(&id.len()) || !dns_label(id) {
             return Err(Status::invalid_argument("invalid installation ID"));
         }
+        Ok(())
+    }
+
+    /// Provider-side name of an instance's resources.
+    pub(crate) fn resource(&self, id: &str) -> Result<String, Status> {
+        Self::validate_id(id)?;
         Ok(format!("{}{id}", self.prefix))
     }
 

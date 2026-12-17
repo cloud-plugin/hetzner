@@ -90,16 +90,20 @@ the provider fills in `__SERVER_NAME__` and `__HOST_LABEL__`.
 ## Hetzner DNS
 
 Manages RRsets in one primary zone of the Hetzner Console through the same
-SDK. Each RRset belongs to exactly one instance through its labels; a foreign
-or unlabelled RRset under an instance name blocks it. Use a token of a project
-that holds only the managed zone.
+SDK. Use a token of a project that holds only the managed zone. Creation
+validates the current label and refuses foreign or unlabelled target RRsets.
 
-If a customer label no longer passes validation, creation still fails.
-Cleanup searches every page of the zone by owner and instance labels.
-`DeleteAddress` selects all matching A and AAAA RRsets. `DeleteRecord`
-also matches the requested name and type. The provider rechecks both labels
-before deletion and stops on conflicting record comments or lookup errors.
-Foreign and unlabelled RRsets are excluded from this search.
+`DeleteAddress` searches the configured zone by owner and instance labels
+and removes all matching A and AAAA RRsets, even after a prefix or suffix
+change. Foreign RRsets at the same name are ignored. Hetzner identifies an
+RRset by name and type, so the provider reads each selected RRset again and
+checks both labels and any record comments before deleting. `DeleteRecord`
+still targets the requested name, type and optional value.
+
+**Keep `owner` stable.** Changing it makes existing RRsets undiscoverable.
+Clean up with the original owner and zone before switching them. Conflicting
+comments, failed lookups or searches requiring more than 1,000 pages block
+cleanup.
 
 | Feature | RPCs | Notes |
 | --- | --- | --- |

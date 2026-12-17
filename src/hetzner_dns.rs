@@ -375,8 +375,8 @@ impl HetznerDns {
     /// even when the API has applied the selector.
     async fn owned_sets(&self, installation: &str) -> Result<Vec<ResourceRecordSet>, Status> {
         let mut sets = Vec::new();
-        let mut page = 1;
-        loop {
+        const MAX_PAGES: i64 = 1000;
+        for page in 1..=MAX_PAGES {
             let params = zones_api::ListRrsetsParams {
                 id_or_name: self.zone.clone(),
                 label_selector: Some(self.naming.selector(installation)),
@@ -398,12 +398,12 @@ impl HetznerDns {
                 return Err(Status::unavailable("unexpected Hetzner DNS page"));
             }
             match pagination.next_page {
-                Some(next) if next == page + 1 => page = next,
-                None if pagination.last_page.is_none_or(|last| last <= page) => break,
+                Some(next) if next == page + 1 => continue,
+                None if pagination.last_page.is_none_or(|last| last <= page) => return Ok(sets),
                 _ => return Err(Status::unavailable("invalid Hetzner DNS pagination")),
             }
         }
-        Ok(sets)
+        Err(Status::unavailable("Hetzner DNS pagination limit exceeded"))
     }
 
     /// Hetzner deletes by name and type. Re-read each selected RRset before
@@ -560,20 +560,14 @@ impl Dns for HetznerDns {
         self.features.require("address")?;
         let request = request.into_inner();
         let installation = &request.installation_id;
-        let name = self.address_name(installation, &request.host_label)?;
+        Naming::validate_id(installation)?;
         let request_id = correlation(request.context)?;
         self.verify_zone().await?;
         let _write = self.write.lock().await;
         let mut sets = Vec::new();
-        if let Some(name) = name {
-            for kind in ["A", "AAAA"] {
-                sets.extend(self.rrset(&name, kind, installation).await?);
-            }
-        } else {
-            for set in self.owned_sets(installation).await? {
-                if matches!(kind_name(&set).as_str(), "A" | "AAAA") {
-                    sets.extend(self.checked_set(&set, installation).await?);
-                }
+        for set in self.owned_sets(installation).await? {
+            if matches!(kind_name(&set).as_str(), "A" | "AAAA") {
+                sets.extend(self.checked_set(&set, installation).await?);
             }
         }
         let removed = !sets.is_empty();
@@ -778,8 +772,16 @@ mod tests {
     struct Fake {
         rrsets: Vec<ResourceRecordSet>,
         writes: Vec<String>,
-        lookup_failure: Option<(i64, StatusCode)>,
+        lookup_failure: Option<(i64, Failure)>,
+        recheck_failure: Option<StatusCode>,
         ignore_selector: bool,
+    }
+
+    #[derive(Clone, Copy)]
+    enum Failure {
+        Http(StatusCode),
+        Transport,
+        MissingMeta,
     }
 
     type Shared = Arc<Mutex<Fake>>;
@@ -846,8 +848,17 @@ mod tests {
             ("GET", [_, "rrsets"]) => {
                 let selector = query["label_selector"].clone();
                 let page: i64 = query["page"].parse().unwrap();
-                if let Some((failed, status)) = fake.lookup_failure && page == failed {
-                    return status.into_response();
+                if let Some((_, failure)) = fake.lookup_failure.filter(|(failed, _)| page == *failed) {
+                    return match failure {
+                        Failure::Http(status) => status.into_response(),
+                        Failure::Transport => {
+                            let broken = futures_util::stream::once(async {
+                                Err::<Bytes, _>(std::io::Error::from(std::io::ErrorKind::ConnectionReset))
+                            });
+                            axum::body::Body::from_stream(broken).into_response()
+                        }
+                        Failure::MissingMeta => Json(json!({"rrsets": []})).into_response(),
+                    };
                 }
                 let sets: Vec<_> = fake
                     .rrsets
@@ -882,10 +893,15 @@ mod tests {
                 fake.rrsets.push(set.clone());
                 Json(json!({"rrset": set, "action": done()})).into_response()
             }
-            ("GET", [_, "rrsets", name, kind]) => match find(&fake, name, kind) {
-                Some(index) => Json(json!({"rrset": fake.rrsets[index]})).into_response(),
-                None => StatusCode::NOT_FOUND.into_response(),
-            },
+            ("GET", [_, "rrsets", name, kind]) => {
+                if let Some(status) = fake.recheck_failure {
+                    return status.into_response();
+                }
+                match find(&fake, name, kind) {
+                    Some(index) => Json(json!({"rrset": fake.rrsets[index]})).into_response(),
+                    None => StatusCode::NOT_FOUND.into_response(),
+                }
+            }
             ("DELETE", [_, "rrsets", name, kind]) => {
                 let index = find(&fake, name, kind).unwrap();
                 fake.rrsets.remove(index);
@@ -927,6 +943,15 @@ mod tests {
         features: &[&str],
         prefix: &str,
     ) -> DnsClient<tonic::transport::Channel> {
+        connect_with_suffix(fake, features, prefix, "fixture.invalid").await
+    }
+
+    async fn connect_with_suffix(
+        fake: &Shared,
+        features: &[&str],
+        prefix: &str,
+        suffix: &str,
+    ) -> DnsClient<tonic::transport::Channel> {
         let (origin, _) =
             test::serve(Router::new().fallback(vendor).with_state(fake.clone())).await;
         let provider = HetznerDns {
@@ -937,7 +962,7 @@ mod tests {
             }),
             features: Arc::new(Features(features.iter().map(|f| f.to_string()).collect())),
             zone: "fixture.invalid".into(),
-            suffix: "fixture.invalid".into(),
+            suffix: suffix.into(),
             write: Default::default(),
         };
         let (channel, _, stop) =
@@ -978,9 +1003,12 @@ mod tests {
             rpc.ensure_address(ensure("")).await.unwrap_err().code(),
             Code::FailedPrecondition
         );
-        assert_eq!(
-            rpc.delete_address(remove()).await.unwrap_err().code(),
-            Code::FailedPrecondition
+        assert!(
+            !rpc.delete_address(remove())
+                .await
+                .unwrap()
+                .into_inner()
+                .removed
         );
         let mut proxied = ensure("");
         proxied.get_mut().proxied = true;
@@ -1312,16 +1340,121 @@ mod tests {
         ];
         let (_, fake) = provider(sets, FEATURES).await;
         let mut rpc = connect(&fake, FEATURES, "shop-").await;
-        for (status, expected) in [
-            (StatusCode::FORBIDDEN, Code::PermissionDenied),
-            (StatusCode::BAD_GATEWAY, Code::Unavailable),
+        for (failure, expected) in [
+            (Failure::Http(StatusCode::FORBIDDEN), Code::PermissionDenied),
+            (
+                Failure::Http(StatusCode::TOO_MANY_REQUESTS),
+                Code::Unavailable,
+            ),
+            (Failure::Http(StatusCode::BAD_GATEWAY), Code::Unavailable),
+            (Failure::Transport, Code::Unavailable),
+            (Failure::MissingMeta, Code::Unavailable),
         ] {
-            fake.lock().unwrap().lookup_failure = Some((2, status));
+            fake.lock().unwrap().lookup_failure = Some((2, failure));
             assert_eq!(
                 rpc.delete_address(address_ref()).await.unwrap_err().code(),
                 expected
             );
         }
         assert!(writes(&fake).is_empty());
+    }
+
+    #[tokio::test]
+    async fn valid_label_with_new_suffix_ignores_foreign_sets_at_both_names() {
+        let (mut original, fake) = provider(vec![], FEATURES).await;
+        original
+            .ensure_address(test::request(AddressRequest {
+                installation_id: ID.into(),
+                host_label: "shop-demo".into(),
+                context: test::context(),
+                public_ipv4: "192.0.2.18".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        let foreign = rrset(
+            "shop-demo",
+            "AAAA",
+            &["2001:db8::1"],
+            test::naming().label_map("another-instance"),
+        );
+        let current = rrset("shop-demo.new", "A", &["192.0.2.2"], HashMap::new());
+        {
+            let mut state = fake.lock().unwrap();
+            state.ignore_selector = true;
+            state.rrsets.extend([foreign.clone(), current.clone()]);
+        }
+        let mut rpc = connect_with_suffix(&fake, FEATURES, "spitzli-", "new.fixture.invalid").await;
+        assert!(
+            rpc.delete_address(address_ref())
+                .await
+                .unwrap()
+                .into_inner()
+                .removed
+        );
+        assert_eq!(fake.lock().unwrap().rrsets, [foreign, current]);
+    }
+
+    #[tokio::test]
+    async fn failed_recheck_blocks_deletion() {
+        let set = rrset(
+            "shop-demo",
+            "A",
+            &["192.0.2.18"],
+            test::naming().label_map(ID),
+        );
+        let (mut rpc, fake) = provider(vec![set], FEATURES).await;
+        fake.lock().unwrap().recheck_failure = Some(StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            rpc.delete_address(address_ref()).await.unwrap_err().code(),
+            Code::Unavailable
+        );
+        assert!(writes(&fake).is_empty());
+    }
+
+    #[tokio::test]
+    async fn owner_lookup_removes_only_the_requested_value_then_the_last_set() {
+        let set = rrset(
+            "mail.shop-demo",
+            "A",
+            &["192.0.2.1", "192.0.2.2"],
+            test::naming().label_map(ID),
+        );
+        let (_, fake) = provider(vec![set], FEATURES).await;
+        let mut rpc = connect(&fake, FEATURES, "shop-").await;
+        let request = |value: &str| {
+            test::request(RecordRequest {
+                installation_id: ID.into(),
+                host_label: "shop-demo".into(),
+                context: test::context(),
+                name: "mail".into(),
+                r#type: "A".into(),
+                content: value.into(),
+                ..Default::default()
+            })
+        };
+        let left = rpc
+            .delete_record(request("192.0.2.1"))
+            .await
+            .unwrap()
+            .into_inner()
+            .records;
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].content, "192.0.2.2");
+        assert!(
+            rpc.delete_record(request("192.0.2.2"))
+                .await
+                .unwrap()
+                .into_inner()
+                .records
+                .is_empty()
+        );
+        assert_eq!(
+            writes(&fake),
+            [
+                "POST fixture.invalid/rrsets/mail.shop-demo/A/actions/remove_records",
+                "DELETE fixture.invalid/rrsets/mail.shop-demo/A"
+            ]
+        );
     }
 }
