@@ -1,0 +1,14 @@
+transport:
+  listen: 127.0.0.1:8795
+  rpc_token_file: /run/hetzner-dns/rpc
+  operator_token_file: /run/hetzner-dns/operator
+naming:
+  prefix: spitzli-
+  owner: core-eu1
+# Hetzner Cloud API token with read/write access to the project holding the zone.
+token_file: /run/spitzli/vendor/hetzner-dns-api
+# Optional features. Omitted means [address]; proxy and tunnel are not
+# available with Hetzner DNS.
+features: [address, records]
+zone: example.com
+suffix: apps.example.com

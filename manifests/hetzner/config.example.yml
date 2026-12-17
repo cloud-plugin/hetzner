@@ -1,0 +1,28 @@
+transport:
+  listen: 127.0.0.1:8791
+  rpc_token_file: /run/hetzner/rpc
+  operator_token_file: /run/hetzner/operator
+naming:
+  prefix: spitzli-
+  owner: core-eu1
+token_file: /run/spitzli/vendor/hetzner-api
+# Optional RPC families. Inspect, Observe, Ensure and Delete are always on;
+# omitted means none of these:
+# power, resize, protection, backups, snapshots, volumes, firewall, metrics, catalog
+features: [power, protection, snapshots, volumes, firewall, catalog]
+# Machine profiles a request may select (EU locations fsn1, nbg1, hel1).
+# Without profiles the provider only observes and deletes.
+profiles:
+  small:
+    server_type: cpx22
+    image: ubuntu-24.04
+    location: nbg1
+  medium:
+    server_type: cpx32
+    image: ubuntu-24.04
+    location: nbg1
+default_profile: small
+bootstrap_file: /etc/spitzli/bootstrap.yml
+# Optional fleet-wide SSH key and shared baseline firewall for every new server.
+ssh_key: 1
+firewall: 1
