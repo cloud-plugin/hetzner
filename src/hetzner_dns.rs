@@ -59,7 +59,11 @@ fn domain(value: &str) -> bool {
 
 /// Labels below an address, for example `_acme-challenge` or `_sip._tcp`.
 fn record_label(value: &str) -> bool {
-    value.len() <= 120
+    value.len() <= 120 && valid_rrset_name(value)
+}
+
+fn valid_rrset_name(value: &str) -> bool {
+    value.len() <= 253
         && value.split('.').all(|label| {
             (1..=63).contains(&label.len())
                 && !label.ends_with('-')
@@ -222,12 +226,19 @@ impl HetznerDns {
 
     /// Absolute address of the installation: <prefix><id> or a customer label.
     fn address(&self, installation: &str, label: &str) -> Result<String, Status> {
-        let label = if label.is_empty() {
-            self.naming.resource(installation)?
+        self.address_name(installation, label)?
+            .ok_or_else(|| Status::invalid_argument("invalid host label"))
+    }
+
+    /// Deletion can recover from a changed label policy, never from an invalid ID.
+    fn address_name(&self, installation: &str, label: &str) -> Result<Option<String>, Status> {
+        let default = self.naming.resource(installation)?;
+        let host = if label.is_empty() {
+            Some(default.as_str())
         } else {
-            self.naming.host_label(label)?.to_owned()
+            self.naming.host_label(label).ok()
         };
-        Ok(format!("{label}.{}", self.suffix))
+        Ok(host.map(|host| format!("{host}.{}", self.suffix)))
     }
 
     /// Zone-relative record name.
@@ -360,25 +371,76 @@ impl HetznerDns {
         }
     }
 
+    /// Finish selection before any writes. Check both ownership labels locally
+    /// even when the API has applied the selector.
+    async fn owned_sets(&self, installation: &str) -> Result<Vec<ResourceRecordSet>, Status> {
+        let mut sets = Vec::new();
+        let mut page = 1;
+        loop {
+            let params = zones_api::ListRrsetsParams {
+                id_or_name: self.zone.clone(),
+                label_selector: Some(self.naming.selector(installation)),
+                per_page: Some(100),
+                page: Some(page),
+                ..Default::default()
+            };
+            let reply = zones_api::list_rrsets(&self.config().await?, params)
+                .await
+                .map_err(upstream)?;
+            sets.extend(
+                reply
+                    .rrsets
+                    .into_iter()
+                    .filter(|set| self.naming.owns(&set.labels, installation)),
+            );
+            let pagination = reply.meta.pagination;
+            if pagination.page != page {
+                return Err(Status::unavailable("unexpected Hetzner DNS page"));
+            }
+            match pagination.next_page {
+                Some(next) if next == page + 1 => page = next,
+                None if pagination.last_page.is_none_or(|last| last <= page) => break,
+                _ => return Err(Status::unavailable("invalid Hetzner DNS pagination")),
+            }
+        }
+        Ok(sets)
+    }
+
+    /// Hetzner deletes by name and type. Re-read each selected RRset before
+    /// mutation and refuse to remove values with a conflicting comment.
+    async fn checked_set(
+        &self,
+        set: &ResourceRecordSet,
+        installation: &str,
+    ) -> Result<Option<ResourceRecordSet>, Status> {
+        if !valid_rrset_name(&set.name) {
+            return Err(Status::failed_precondition("invalid owned RRset name"));
+        }
+        let name = format!("{}.{}", set.name, self.zone);
+        let current = self.rrset(&name, &kind_name(set), installation).await?;
+        let comment = self.naming.dns_comment(installation);
+        if let Some(current) = &current
+            && current
+                .records
+                .iter()
+                .any(|r| r.comment.as_ref().is_some_and(|c| c != &comment))
+        {
+            return Err(Status::failed_precondition(
+                "conflicting DNS record ownership",
+            ));
+        }
+        Ok(current)
+    }
+
     async fn list(&self, installation: &str, label: &str) -> Result<RecordList, Status> {
-        let address = self
-            .relative(&self.address(installation, label)?)
-            .to_owned();
-        let below = format!(".{address}");
-        let params = zones_api::ListRrsetsParams {
-            id_or_name: self.zone.clone(),
-            label_selector: Some(self.naming.selector(installation)),
-            // ponytail: one page of 100 RRsets per installation.
-            per_page: Some(100),
-            ..Default::default()
-        };
-        let reply = zones_api::list_rrsets(&self.config().await?, params)
-            .await
-            .map_err(upstream)?;
+        let host = self.address_name(installation, label)?;
+        let address = host.as_deref().map(|name| self.relative(name));
+        let below = address.map(|name| format!(".{name}"));
         let mut records = Vec::new();
-        for set in reply.rrsets {
-            if !self.naming.owns(&set.labels, installation)
-                || (set.name != address && !set.name.ends_with(&below))
+        for set in self.owned_sets(installation).await? {
+            if let (Some(address), Some(below)) = (address, &below)
+                && set.name != address
+                && !set.name.ends_with(below)
             {
                 continue;
             }
@@ -400,7 +462,10 @@ impl HetznerDns {
         Ok(RecordList { records })
     }
 
-    fn record_target(&self, request: &RecordRequest) -> Result<(String, String, String), Status> {
+    fn record_target(
+        request: &RecordRequest,
+        address: String,
+    ) -> Result<(String, String, String), Status> {
         let kind = request.r#type.as_str();
         if !TYPES.contains(&kind) {
             return Err(Status::invalid_argument("unsupported record type"));
@@ -408,7 +473,6 @@ impl HetznerDns {
         if !request.name.is_empty() && !record_label(&request.name) {
             return Err(Status::invalid_argument("invalid record name"));
         }
-        let address = self.address(&request.installation_id, &request.host_label)?;
         let name = if request.name.is_empty() {
             address
         } else {
@@ -496,18 +560,25 @@ impl Dns for HetznerDns {
         self.features.require("address")?;
         let request = request.into_inner();
         let installation = &request.installation_id;
-        let name = self.address(installation, &request.host_label)?;
+        let name = self.address_name(installation, &request.host_label)?;
         let request_id = correlation(request.context)?;
         self.verify_zone().await?;
         let _write = self.write.lock().await;
-        let sets = [
-            self.rrset(&name, "A", installation).await?,
-            self.rrset(&name, "AAAA", installation).await?,
-        ];
-        let mut removed = false;
-        for set in sets.iter().flatten() {
+        let mut sets = Vec::new();
+        if let Some(name) = name {
+            for kind in ["A", "AAAA"] {
+                sets.extend(self.rrset(&name, kind, installation).await?);
+            }
+        } else {
+            for set in self.owned_sets(installation).await? {
+                if matches!(kind_name(&set).as_str(), "A" | "AAAA") {
+                    sets.extend(self.checked_set(&set, installation).await?);
+                }
+            }
+        }
+        let removed = !sets.is_empty();
+        for set in &sets {
             self.delete_rrset(set).await?;
-            removed = true;
         }
         tracing::info!(%request_id, %installation, removed, "Hetzner DNS address deletion requested");
         Ok(Response::new(AddressRemoval { removed }))
@@ -522,7 +593,8 @@ impl Dns for HetznerDns {
         if request.proxied {
             self.features.require("proxy")?;
         }
-        let (name, kind, value) = self.record_target(&request)?;
+        let address = self.address(&request.installation_id, &request.host_label)?;
+        let (name, kind, value) = Self::record_target(&request, address)?;
         if value.is_empty() {
             return Err(Status::invalid_argument("record content is required"));
         }
@@ -624,12 +696,29 @@ impl Dns for HetznerDns {
     ) -> Result<Response<RecordList>, Status> {
         self.features.require("records")?;
         let request = request.into_inner();
-        let (name, kind, value) = self.record_target(&request)?;
         let installation = &request.installation_id;
+        let address = self.address_name(installation, &request.host_label)?;
+        let by_owner = address.is_none();
+        let (name, kind, value) = Self::record_target(
+            &request,
+            address.unwrap_or_else(|| format!("{}.{}", request.host_label, self.suffix)),
+        )?;
         let request_id = correlation(request.context.clone())?;
         self.verify_zone().await?;
         let _write = self.write.lock().await;
-        if let Some(set) = self.rrset(&name, &kind, installation).await? {
+        let target = if by_owner {
+            let sets = self.owned_sets(installation).await?;
+            match sets
+                .iter()
+                .find(|set| set.name == self.relative(&name) && kind_name(set) == kind)
+            {
+                Some(set) => self.checked_set(set, installation).await?,
+                None => None,
+            }
+        } else {
+            self.rrset(&name, &kind, installation).await?
+        };
+        if let Some(set) = target {
             let others = set.records.iter().any(|record| record.value != value);
             if value.is_empty() || !others {
                 self.delete_rrset(&set).await?;
@@ -689,6 +778,8 @@ mod tests {
     struct Fake {
         rrsets: Vec<ResourceRecordSet>,
         writes: Vec<String>,
+        lookup_failure: Option<(i64, StatusCode)>,
+        ignore_selector: bool,
     }
 
     type Shared = Arc<Mutex<Fake>>;
@@ -754,18 +845,29 @@ mod tests {
             .into_response(),
             ("GET", [_, "rrsets"]) => {
                 let selector = query["label_selector"].clone();
+                let page: i64 = query["page"].parse().unwrap();
+                if let Some((failed, status)) = fake.lookup_failure && page == failed {
+                    return status.into_response();
+                }
                 let sets: Vec<_> = fake
                     .rrsets
                     .iter()
                     .filter(|set| {
-                        selector.split(',').all(|pair| {
+                        fake.ignore_selector || selector.split(',').all(|pair| {
                             let (key, value) = pair.split_once('=').unwrap();
                             set.labels.get(key).is_some_and(|v| v == value)
                         })
                     })
                     .cloned()
                     .collect();
-                Json(json!({"rrsets": sets, "meta": models::Meta::default()})).into_response()
+                let last = sets.len() as i64;
+                let meta = models::Meta::new(models::Pagination {
+                    page, per_page: 1, last_page: Some(last),
+                    next_page: (page < last).then_some(page + 1),
+                    ..Default::default()
+                });
+                let batch: Vec<_> = sets.into_iter().skip(page as usize - 1).take(1).collect();
+                Json(json!({"rrsets": batch, "meta": meta})).into_response()
             }
             ("POST", [_, "rrsets"]) => {
                 let create: models::ResourceRecordSetToCreate =
@@ -816,11 +918,23 @@ mod tests {
             rrsets,
             ..Default::default()
         }));
+        let rpc = connect(&fake, features, "spitzli-").await;
+        (rpc, fake)
+    }
+
+    async fn connect(
+        fake: &Shared,
+        features: &[&str],
+        prefix: &str,
+    ) -> DnsClient<tonic::transport::Channel> {
         let (origin, _) =
             test::serve(Router::new().fallback(vendor).with_state(fake.clone())).await;
         let provider = HetznerDns {
             api: Api::new(origin, "vendor-token", None).unwrap(),
-            naming: Arc::new(test::naming()),
+            naming: Arc::new(Naming {
+                prefix: prefix.into(),
+                ..test::naming()
+            }),
             features: Arc::new(Features(features.iter().map(|f| f.to_string()).collect())),
             zone: "fixture.invalid".into(),
             suffix: "fixture.invalid".into(),
@@ -829,7 +943,7 @@ mod tests {
         let (channel, _, stop) =
             test::native(move |server| server.add_service(DnsServer::new(provider))).await;
         std::mem::forget(stop);
-        (DnsClient::new(channel), fake)
+        DnsClient::new(channel)
     }
 
     fn writes(fake: &Shared) -> Vec<String> {
@@ -1056,5 +1170,158 @@ mod tests {
             fake.lock().unwrap().rrsets[0].name,
             format!("mail.{address}")
         );
+    }
+
+    fn address_ref() -> Request<AddressRef> {
+        test::request(AddressRef {
+            installation_id: ID.into(),
+            host_label: "shop-demo".into(),
+            context: test::context(),
+        })
+    }
+
+    #[tokio::test]
+    async fn changed_prefix_deletes_owned_sets_across_pages() {
+        let (mut original, fake) = provider(vec![], FEATURES).await;
+        let address = || {
+            test::request(AddressRequest {
+                installation_id: ID.into(),
+                host_label: "shop-demo".into(),
+                context: test::context(),
+                public_ipv4: "192.0.2.18".into(),
+                public_ipv6: "2001:db8::1".into(),
+                ..Default::default()
+            })
+        };
+        let txt = || {
+            test::request(RecordRequest {
+                installation_id: ID.into(),
+                host_label: "shop-demo".into(),
+                context: test::context(),
+                name: "mail".into(),
+                r#type: "TXT".into(),
+                content: "keep".into(),
+                ..Default::default()
+            })
+        };
+        original.ensure_address(address()).await.unwrap();
+        original.ensure_record(txt()).await.unwrap();
+        let foreign = rrset(
+            "shop-demo",
+            "MX",
+            &["10 mx.example.invalid."],
+            test::naming().label_map("another-instance"),
+        );
+        {
+            let mut state = fake.lock().unwrap();
+            state.ignore_selector = true;
+            state.rrsets.insert(0, foreign.clone());
+        }
+        let mut rpc = connect(&fake, FEATURES, "shop-").await;
+        assert_eq!(
+            rpc.ensure_address(address()).await.unwrap_err().code(),
+            Code::InvalidArgument
+        );
+        assert_eq!(
+            rpc.ensure_record(txt()).await.unwrap_err().code(),
+            Code::InvalidArgument
+        );
+        for expected in [true, false] {
+            assert_eq!(
+                rpc.delete_address(address_ref())
+                    .await
+                    .unwrap()
+                    .into_inner()
+                    .removed,
+                expected
+            );
+        }
+        let records = rpc
+            .list_records(address_ref())
+            .await
+            .unwrap()
+            .into_inner()
+            .records;
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].r#type, "TXT");
+        assert!(
+            rpc.delete_record(txt())
+                .await
+                .unwrap()
+                .into_inner()
+                .records
+                .is_empty()
+        );
+        assert_eq!(fake.lock().unwrap().rrsets, [foreign]);
+    }
+
+    #[tokio::test]
+    async fn rejected_label_never_authorizes_foreign_or_mixed_sets() {
+        let foreign = rrset(
+            "shop-demo",
+            "A",
+            &["192.0.2.1"],
+            test::naming().label_map("another-instance"),
+        );
+        let (_, fake) = provider(vec![foreign], FEATURES).await;
+        fake.lock().unwrap().ignore_selector = true;
+        let mut rpc = connect(&fake, FEATURES, "shop-").await;
+        assert!(
+            !rpc.delete_address(address_ref())
+                .await
+                .unwrap()
+                .into_inner()
+                .removed
+        );
+        let mut mixed = rrset(
+            "shop-demo",
+            "AAAA",
+            &["2001:db8::1"],
+            test::naming().label_map(ID),
+        );
+        mixed.records[0].comment = Some("foreign".into());
+        fake.lock().unwrap().rrsets.push(mixed);
+        assert_eq!(
+            rpc.delete_address(address_ref()).await.unwrap_err().code(),
+            Code::FailedPrecondition
+        );
+        let mut bad = address_ref();
+        bad.get_mut().installation_id.clear();
+        assert_eq!(
+            rpc.delete_address(bad).await.unwrap_err().code(),
+            Code::InvalidArgument
+        );
+        assert!(writes(&fake).is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_owner_lookup_blocks_deletion_before_writes() {
+        let sets = vec![
+            rrset(
+                "shop-demo",
+                "A",
+                &["192.0.2.1"],
+                test::naming().label_map(ID),
+            ),
+            rrset(
+                "shop-demo",
+                "AAAA",
+                &["2001:db8::1"],
+                test::naming().label_map(ID),
+            ),
+        ];
+        let (_, fake) = provider(sets, FEATURES).await;
+        let mut rpc = connect(&fake, FEATURES, "shop-").await;
+        for (status, expected) in [
+            (StatusCode::FORBIDDEN, Code::PermissionDenied),
+            (StatusCode::BAD_GATEWAY, Code::Unavailable),
+        ] {
+            fake.lock().unwrap().lookup_failure = Some((2, status));
+            assert_eq!(
+                rpc.delete_address(address_ref()).await.unwrap_err().code(),
+                expected
+            );
+        }
+        assert!(writes(&fake).is_empty());
     }
 }

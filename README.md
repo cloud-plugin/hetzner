@@ -94,6 +94,13 @@ SDK. Each RRset belongs to exactly one instance through its labels; a foreign
 or unlabelled RRset under an instance name blocks it. Use a token of a project
 that holds only the managed zone.
 
+If a customer label no longer passes validation, creation still fails.
+Cleanup searches every page of the zone by owner and instance labels.
+`DeleteAddress` selects all matching A and AAAA RRsets. `DeleteRecord`
+also matches the requested name and type. The provider rechecks both labels
+before deletion and stops on conflicting record comments or lookup errors.
+Foreign and unlabelled RRsets are excluded from this search.
+
 | Feature | RPCs | Notes |
 | --- | --- | --- |
 | `address` | Ensure/DeleteAddress | A and AAAA; the default when `features` is omitted |
