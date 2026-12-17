@@ -26,3 +26,6 @@ tracing-subscriber = "0.3"
 url = { version = "2", features = ["serde"] }
 wire = { git = "https://github.com/spitzli/cloud.git", rev = "ad2c9736112e3241d79233e446fdf28876f09769" }
 yaml_serde = "0.10"
+
+[dev-dependencies]
+futures-util = { version = "0.3", default-features = false }
