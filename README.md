@@ -45,6 +45,45 @@ default_profile: small
 bootstrap_file: /etc/spitzli/bootstrap.yml
 ```
 
+## Live VM settings
+
+Set `SPITZLI_HETZNER_LIVE` on `hetzner-provider` to an absolute file path
+to opt in. Mount a private memory-backed directory read-only in the provider.
+The operator writes a mode 0600 file owned by the provider UID, then renames
+it into that directory. Mount the directory itself so replacements are visible.
+Keep the document out of logs, backup exports and source control.
+
+```json
+{
+  "revision": 0,
+  "token": null,
+  "profiles": {
+    "small": {"server_type":"cpx22","image":"ubuntu-24.04","location":"nbg1"}
+  },
+  "default_profile": "small",
+  "features": ["catalog"]
+}
+```
+
+All five fields are required. The revision is a nonnegative, JavaScript-safe
+integer controlled by the operator. Publish the entire desired feature list
+with unique, recognized names. Include 1–32 profiles, retaining the names
+defined by the deployment. Images must come from the deployment's profile
+list. Locations are fsn1, nbg1 or hel1. The server type can be ARM or x86.
+The runner and boot image must support the selected architecture.
+
+Use `token: null` for the deployment credential or provide a replacement
+of 1–4096 printable ASCII characters without spaces. Keep the deployment
+token file available for startup and fallback. Rotate within the same
+Hetzner project to preserve access to existing instances.
+
+Each VM RPC and status probe loads the current snapshot. A running operation
+keeps one credential and profile set. Mutations queue before taking their
+snapshot. A missing, malformed or insecure live file makes the provider
+unavailable until repaired. Leave the environment variable unset for the
+original file-based configuration. Naming, ownership markers, network, SSH
+key, firewall, transport and bootstrap stay under deployment control.
+
 ## Ownership
 
 Resources carry the labels `spitzli.cloud/owner=<owner>` and

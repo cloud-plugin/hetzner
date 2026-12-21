@@ -1,6 +1,6 @@
 use cloud_plugin_hetzner::{
     config_path,
-    hetzner::{Hetzner, Settings},
+    hetzner::{Hetzner, LiveHetzner, Settings},
     read_settings, shutdown,
 };
 use wire::vm::virtual_machines_server::VirtualMachinesServer;
@@ -12,6 +12,8 @@ async fn main() -> anyhow::Result<()> {
     let settings: Settings = read_settings(&path)?;
     let transport = settings.transport.clone();
     let provider = Hetzner::open(settings).await?;
+    let live_path = std::env::var_os("SPITZLI_HETZNER_LIVE").map(std::path::PathBuf::from);
+    let provider = LiveHetzner::new(provider, live_path.as_deref())?;
     let probe = provider.clone();
     transport
         .bind("hetzner", "Hetzner Cloud", move || {

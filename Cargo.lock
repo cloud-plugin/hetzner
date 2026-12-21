@@ -241,8 +241,10 @@ dependencies = [
  "hcloud",
  "plugin-server",
  "reqwest",
+ "rustix",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tonic",
  "tracing",
@@ -250,6 +252,7 @@ dependencies = [
  "url",
  "wire",
  "yaml_serde",
+ "zeroize",
 ]
 
 [[package]]

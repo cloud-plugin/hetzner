@@ -27,6 +27,9 @@ use wire::vm::{
 
 use crate::{Api, Features, Naming, Transport, correlation, upstream};
 
+mod live;
+pub use live::LiveHetzner;
+
 /// Optional RPC families. Inspect, Observe, Ensure and Delete are always on.
 pub const FEATURES: &[&str] = &[
     "power",
@@ -283,6 +286,23 @@ fn metric(value: &models::MetricsTimeSeriesValue) -> Option<f64> {
     }
 }
 
+fn valid_profiles(
+    profiles: &BTreeMap<String, Profile>,
+    default_profile: &str,
+    bootstrap: &str,
+) -> bool {
+    profiles.iter().all(|(name, profile)| {
+        crate::dns_label(name)
+                    // EU locations only.
+                    && matches!(profile.location.as_str(), "fsn1" | "nbg1" | "hel1")
+                    && crate::dns_label(&profile.server_type)
+                    && image_name(&profile.image)
+    }) && (profiles.is_empty()
+        || (profiles.contains_key(default_profile)
+            && bootstrap.len() <= 32768
+            && bootstrap.starts_with("#cloud-config\n")))
+}
+
 impl Hetzner {
     pub async fn open(settings: Settings) -> anyhow::Result<Self> {
         settings.naming.validate()?;
@@ -298,16 +318,7 @@ impl Hetzner {
             None => String::new(),
         };
         ensure!(
-            settings.profiles.iter().all(|(name, profile)| {
-                crate::dns_label(name)
-                    // EU locations only.
-                    && matches!(profile.location.as_str(), "fsn1" | "nbg1" | "hel1")
-                    && crate::dns_label(&profile.server_type)
-                    && image_name(&profile.image)
-            }) && (settings.profiles.is_empty()
-                || (settings.profiles.contains_key(&default_profile)
-                    && bootstrap.len() <= 32768
-                    && bootstrap.starts_with("#cloud-config\n")))
+            valid_profiles(&settings.profiles, &default_profile, &bootstrap)
                 && [settings.network, settings.firewall, settings.ssh_key]
                     .into_iter()
                     .flatten()

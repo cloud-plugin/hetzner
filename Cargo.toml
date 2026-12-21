@@ -14,6 +14,8 @@ unsafe_code = "forbid"
 hcloud = { version = "0.27", default-features = false, features = ["rustls-tls"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 anyhow = "1"
+rustix = { version = "1", features = ["fs", "process"] }
+zeroize = "1"
 axum = "0.8.9"
 plugin-server = { git = "https://github.com/spitzli/cloud.git", rev = "ad2c9736112e3241d79233e446fdf28876f09769" }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "query"] }
@@ -28,4 +30,5 @@ wire = { git = "https://github.com/spitzli/cloud.git", rev = "ad2c9736112e3241d7
 yaml_serde = "0.10"
 
 [dev-dependencies]
+tempfile = "3"
 futures-util = { version = "0.3", default-features = false }

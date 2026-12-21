@@ -274,8 +274,7 @@ struct Api {
 #[derive(Clone)]
 enum ApiAuthorization {
     File(TokenFile),
-    #[cfg(test)]
-    Fixture(String),
+    Fixed(zeroize::Zeroizing<String>),
 }
 
 fn bearer(token: &str) -> anyhow::Result<HeaderValue> {
@@ -287,7 +286,11 @@ fn bearer(token: &str) -> anyhow::Result<HeaderValue> {
 impl Api {
     #[cfg(test)]
     fn new(base: Url, token: &str, ca: Option<&Path>) -> anyhow::Result<Self> {
-        Self::with_authorization(base, ApiAuthorization::Fixture(token.into()), ca)
+        Self::with_authorization(
+            base,
+            ApiAuthorization::Fixed(zeroize::Zeroizing::new(token.into())),
+            ca,
+        )
     }
 
     async fn from_file(base: Url, path: &Path, ca: Option<&Path>) -> anyhow::Result<Self> {
@@ -335,8 +338,7 @@ impl Api {
                 .read(4096)
                 .await
                 .map_err(|_| Status::unavailable("provider credential unavailable")),
-            #[cfg(test)]
-            ApiAuthorization::Fixture(token) => Ok(token.clone()),
+            ApiAuthorization::Fixed(token) => Ok(token.to_string()),
         }
     }
 
