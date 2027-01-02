@@ -25,7 +25,8 @@ const context = {
   lastRelease: last ? { version: semver.clean(last), gitTag: last } : {},
 };
 const config = { preset: 'conventionalcommits' };
-const bump = await analyzeCommits(config, context);
+const bump = await analyzeCommits(last && semver.major(last) === 0
+  ? { ...config, releaseRules: [{ breaking: true, release: 'minor' }] } : config, context);
 // The stable first version belongs to the project. Later releases follow Conventional Commits.
 const target = last ? (bump && semver.inc(last, bump)) : version;
 const summary = 'Source ' + version + ' · previous ' + (last || 'none') + ' · proposed ' + (target || 'no release');
